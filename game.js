@@ -438,6 +438,14 @@
     };
   }
 
+  function dragCircleFromEdge(startX, startY, endX, endY) {
+    return {
+      x: (startX + endX) / 2,
+      y: (startY + endY) / 2,
+      radius: distance(startX, startY, endX, endY) / 2,
+    };
+  }
+
   function hitNode(x, y) {
     let hit = null;
     let hitDistance = Infinity;
@@ -2276,7 +2284,7 @@
     }
 
     if (state.mouse.down && state.mouse.dragging) {
-      const r = distance(
+      const circle = dragCircleFromEdge(
         state.mouse.startX,
         state.mouse.startY,
         state.mouse.x,
@@ -2287,7 +2295,7 @@
       ctx.strokeStyle = "#2f6fab";
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      ctx.arc(state.mouse.startX, state.mouse.startY, r, 0, TAU);
+      ctx.arc(circle.x, circle.y, circle.radius, 0, TAU);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
@@ -2362,7 +2370,13 @@
     );
 
     if (state.mouse.dragging && dragDistance > 10) {
-      selectUnitsInCircle(state.mouse.startX, state.mouse.startY, dragDistance);
+      const circle = dragCircleFromEdge(
+        state.mouse.startX,
+        state.mouse.startY,
+        point.x,
+        point.y,
+      );
+      selectUnitsInCircle(circle.x, circle.y, circle.radius);
     } else {
       const node = hitNode(point.x, point.y);
       if (node && state.selected.size > 0) {
