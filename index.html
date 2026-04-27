@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Node Field</title>
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <main id="game-shell" aria-label="Node Field">
+      <canvas id="game" aria-label="Strategy game board"></canvas>
+      <section id="hud" aria-live="polite">
+        <div class="brand">
+          <span class="brand-mark"></span>
+          <div>
+            <h1>Node Field</h1>
+            <p id="status">Board ready</p>
+          </div>
+        </div>
+        <div class="stats" aria-label="Match status">
+          <div>
+            <span>Nodes</span>
+            <strong id="node-score">0 - 0</strong>
+          </div>
+          <div>
+            <span>Units</span>
+            <strong id="unit-score">0 - 0</strong>
+          </div>
+          <div>
+            <span>Selected</span>
+            <strong id="selected-count">0</strong>
+          </div>
+        </div>
+        <button id="restart" type="button" title="Generate a new map">New Map</button>
+      </section>
+      <div id="message" hidden></div>
+    </main>
+    <script src="./game.js"></script>
+  </body>
+</html>
