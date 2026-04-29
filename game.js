@@ -4,18 +4,40 @@
   const canvas = document.getElementById("game");
   const shell = document.getElementById("game-shell");
   const ctx = canvas.getContext("2d");
+  const homeScreen = document.getElementById("home-screen");
+  const homeStatusEl = document.getElementById("home-status");
+  const modeActionsEl = document.getElementById("mode-actions");
+  const multiplayerPanelEl = document.getElementById("multiplayer-panel");
+  const singleplayerEl = document.getElementById("singleplayer");
+  const multiplayerEl = document.getElementById("multiplayer");
+  const createRoomEl = document.getElementById("create-room");
+  const joinRoomEl = document.getElementById("join-room");
+  const backMenuEl = document.getElementById("back-menu");
+  const roomInputEl = document.getElementById("room-input");
+  const roomFieldEl = document.querySelector(".room-field");
+  const roomCardEl = document.getElementById("room-card");
+  const roomNumberEl = document.getElementById("room-number");
   const statusEl = document.getElementById("status");
   const nodeScoreEl = document.getElementById("node-score");
   const unitScoreEl = document.getElementById("unit-score");
   const selectedEl = document.getElementById("selected-count");
   const restartEl = document.getElementById("restart");
+  const homeEl = document.getElementById("home");
   const messageEl = document.getElementById("message");
 
   const TAU = Math.PI * 2;
   const CAPTURED_NODE_HP = 0;
   const GUARD_RADIUS = 28;
   const MAX_UNITS = 900;
-  const AI_ENABLED = true;
+  const SINGLEPLAYER_AI_ENABLED = true;
+  const NETWORK_PROTOCOL = "node-field-v1";
+  const ROOM_PARAM = "room";
+  const SNAPSHOT_INTERVAL = 0.08;
+  const JOIN_TIMEOUT_MS = 1200;
+  const COUNTDOWN_STEP_MS = 800;
+  const COUNTDOWN_STEPS = ["3", "2", "1", "Start!"];
+  const ROOM_MIN = 100000;
+  const ROOM_MAX = 999999;
   const AI_DECISION_INTERVAL = 0.28;
   const AI_HORIZON = 22;
   const AI_AVERAGE_SPEED = ((112 + 146) / 2) * (2 / 3);
@@ -95,10 +117,33 @@
     selected: new Set(),
     nextNodeId: 1,
     nextUnitId: 1,
-    phase: "playing",
+    phase: "menu",
+    winner: null,
+    rng: Math.random,
     ai: {
       elapsed: 0,
       lastOrder: "opening",
+    },
+    countdown: {
+      timer: null,
+      token: 0,
+    },
+    match: {
+      mode: "menu",
+      localOwner: OWNER.PLAYER,
+      isHost: true,
+      connected: false,
+      roomId: null,
+      peer: null,
+      conn: null,
+      closing: false,
+      joinAttempts: 0,
+      joinTimer: null,
+      snapshotElapsed: 0,
+      clientId:
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random()}`,
     },
     mouse: {
       id: null,
@@ -108,6 +153,8 @@
       y: 0,
       startX: 0,
       startY: 0,
+      circleAxisX: 0,
+      circleAxisY: 0,
       hoverNode: null,
     },
   };
@@ -116,8 +163,33 @@
     return Math.max(min, Math.min(max, value));
   }
 
+  function hashSeed(value) {
+    const text = String(value);
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i += 1) {
+      hash ^= text.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    return hash >>> 0;
+  }
+
+  function makeRng(seed) {
+    let value = seed >>> 0;
+    return () => {
+      value += 0x6d2b79f5;
+      let t = value;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function setRandomSeed(seed) {
+    state.rng = makeRng(hashSeed(seed));
+  }
+
   function rand(min, max) {
-    return Math.random() * (max - min) + min;
+    return state.rng() * (max - min) + min;
   }
 
   function randInt(min, max) {
@@ -200,6 +272,47 @@
     return state.units.filter((unit) => unit.owner === owner).length;
   }
 
+  function localOwner() {
+    return state.match.localOwner;
+  }
+
+  function enemyOwner() {
+    return otherOwner(localOwner());
+  }
+
+  function shouldFlipBoard() {
+    return state.match.mode === "multi" && localOwner() === OWNER.AI;
+  }
+
+  function toViewPoint(x, y) {
+    if (!shouldFlipBoard()) {
+      return { x, y };
+    }
+    return {
+      x: state.width - x,
+      y: state.height - y,
+    };
+  }
+
+  function toWorldPoint(x, y) {
+    return toViewPoint(x, y);
+  }
+
+  function colorsForOwner(owner) {
+    if (owner === OWNER.NEUTRAL) {
+      return COLORS.neutral;
+    }
+    return owner === localOwner() ? COLORS.player : COLORS.ai;
+  }
+
+  function isMultiplayerClient() {
+    return state.match.mode === "multi" && !state.match.isHost;
+  }
+
+  function isAiEnabled() {
+    return state.match.mode === "single" && SINGLEPLAYER_AI_ENABLED;
+  }
+
   function stationedUnitsAt(nodeId, owner) {
     return state.units.filter(
       (unit) =>
@@ -218,9 +331,9 @@
     );
   }
 
-  function isSelectableUnit(unit) {
+  function isSelectableUnit(unit, owner = localOwner()) {
     return (
-      unit.owner === OWNER.PLAYER &&
+      unit.owner === owner &&
       (unit.state === "stationed" ||
         unit.state === "moving" ||
         unit.state === "guarding")
@@ -284,7 +397,7 @@
       radius: 24,
       production: 0,
       flash: 0,
-      seed: Math.random() * TAU,
+      seed: rand(0, TAU),
     };
     syncNodeRadius(node);
     state.nodes.push(node);
@@ -376,15 +489,21 @@
     }
   }
 
-  function newGame() {
+  function newGame(options = {}) {
+    clearCountdown();
+    const seed = options.seed ?? `single-${Date.now()}-${Math.random()}`;
+    setRandomSeed(seed);
     state.nodes = [];
     state.units = [];
     state.selected.clear();
     state.nextNodeId = 1;
     state.nextUnitId = 1;
-    state.phase = "playing";
+    state.phase = options.phase ?? "playing";
+    state.winner = null;
+    state.match.snapshotElapsed = 0;
     state.ai.elapsed = 0;
-    state.ai.lastOrder = "opening";
+    state.ai.lastOrder = state.match.mode === "multi" ? "multiplayer" : "opening";
+    messageEl.classList.remove("countdown-message", "countdown-pop");
     messageEl.hidden = true;
 
     const totalNodes = clamp(
@@ -432,17 +551,24 @@
 
   function pointerPosition(event) {
     const rect = canvas.getBoundingClientRect();
-    return {
-      x: ((event.clientX - rect.left) / rect.width) * state.width,
-      y: ((event.clientY - rect.top) / rect.height) * state.height,
-    };
+    const x = ((event.clientX - rect.left) / rect.width) * state.width;
+    const y = ((event.clientY - rect.top) / rect.height) * state.height;
+    return toWorldPoint(x, y);
   }
 
-  function dragCircleFromEdge(startX, startY, endX, endY) {
+  function dragCircleFromLockedEdge(startX, startY, endX, endY, axisX, axisY) {
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const hasLockedAxis = Math.hypot(axisX, axisY) > 0;
+    const axisLength = hasLockedAxis ? Math.hypot(axisX, axisY) : Math.hypot(dx, dy) || 1;
+    const ux = (hasLockedAxis ? axisX : dx) / axisLength;
+    const uy = (hasLockedAxis ? axisY : dy) / axisLength;
+    const diameter = Math.max(0, dx * ux + dy * uy);
+
     return {
-      x: (startX + endX) / 2,
-      y: (startY + endY) / 2,
-      radius: distance(startX, startY, endX, endY) / 2,
+      x: startX + ux * diameter * 0.5,
+      y: startY + uy * diameter * 0.5,
+      radius: diameter * 0.5,
     };
   }
 
@@ -480,9 +606,9 @@
     updateHud();
   }
 
-  function selectPlayerNode(node) {
+  function selectLocalNode(node) {
     clearSelection();
-    stationedUnitsAt(node.id, OWNER.PLAYER).forEach((unit) => {
+    stationedUnitsAt(node.id, localOwner()).forEach((unit) => {
       unit.selected = true;
       state.selected.add(unit.id);
     });
@@ -536,14 +662,18 @@
     return true;
   }
 
-  function dispatchSelected(target) {
-    const selectedUnits = state.units.filter(
+  function selectedLocalUnits() {
+    return state.units.filter(
       (unit) =>
         state.selected.has(unit.id) &&
-        unit.owner === OWNER.PLAYER &&
-        (unit.state === "stationed" ||
-          unit.state === "moving" ||
-          unit.state === "guarding"),
+        isSelectableUnit(unit, localOwner()),
+    );
+  }
+
+  function executeUnitOrderToNode(owner, unitIds, target) {
+    const unitIdSet = new Set(unitIds);
+    const selectedUnits = state.units.filter(
+      (unit) => unitIdSet.has(unit.id) && isSelectableUnit(unit, owner),
     );
 
     let sent = 0;
@@ -553,14 +683,13 @@
       }
     });
 
-    if (sent > 0) {
-      clearSelection();
-    }
+    return sent;
   }
 
-  function dispatchSelectedToPoint(x, y) {
+  function executeUnitOrderToPoint(owner, unitIds, x, y) {
+    const unitIdSet = new Set(unitIds);
     const selectedUnits = state.units.filter(
-      (unit) => state.selected.has(unit.id) && isSelectableUnit(unit),
+      (unit) => unitIdSet.has(unit.id) && isSelectableUnit(unit, owner),
     );
 
     let sent = 0;
@@ -570,9 +699,60 @@
       }
     });
 
-    if (sent > 0) {
-      clearSelection();
+    return sent;
+  }
+
+  function dispatchSelected(target) {
+    const selectedUnits = selectedLocalUnits();
+    const unitIds = selectedUnits.map((unit) => unit.id);
+    if (unitIds.length === 0) {
+      return;
     }
+
+    if (isMultiplayerClient()) {
+      executeUnitOrderToNode(localOwner(), unitIds, target);
+      sendNetworkMessage({
+        type: "order",
+        order: {
+          kind: "node",
+          owner: localOwner(),
+          unitIds,
+          targetId: target.id,
+        },
+      });
+    } else {
+      executeUnitOrderToNode(localOwner(), unitIds, target);
+      sendSnapshot(true);
+    }
+
+    clearSelection();
+  }
+
+  function dispatchSelectedToPoint(x, y) {
+    const selectedUnits = selectedLocalUnits();
+    const unitIds = selectedUnits.map((unit) => unit.id);
+    if (unitIds.length === 0) {
+      return;
+    }
+
+    if (isMultiplayerClient()) {
+      executeUnitOrderToPoint(localOwner(), unitIds, x, y);
+      sendNetworkMessage({
+        type: "order",
+        order: {
+          kind: "point",
+          owner: localOwner(),
+          unitIds,
+          xRatio: clamp(x / Math.max(1, state.width), 0, 1),
+          yRatio: clamp(y / Math.max(1, state.height), 0, 1),
+        },
+      });
+    } else {
+      executeUnitOrderToPoint(localOwner(), unitIds, x, y);
+      sendSnapshot(true);
+    }
+
+    clearSelection();
   }
 
   function addHp(node, amount) {
@@ -835,6 +1015,109 @@
           guardUnit(unit, targetX, targetY);
         }
         return;
+      }
+
+      const step = Math.min(d, unit.speed * speedScale * dt);
+      unit.x += (dx / d) * step;
+      unit.y += (dy / d) * step;
+    });
+  }
+
+  function updateClientVisuals(dt) {
+    state.nodes.forEach((node) => {
+      node.flash = Math.max(0, node.flash - dt * 2.2);
+    });
+
+    state.units.forEach((unit) => {
+      if (unit.state === "stationed") {
+        const node = getNode(unit.nodeId);
+        if (!node || node.owner !== unit.owner) {
+          return;
+        }
+
+        const orbitBlend = unit.orbitBlend ?? 1;
+        unit.angle += unit.orbitSpeed * dt * orbitBlend;
+        unit.orbitRadius +=
+          (node.radius + 15 - unit.orbitRadius) * dt * 0.2 * orbitBlend;
+        unit.orbitBlend = clamp(orbitBlend + dt * 2.4, 0, 1);
+        const wobble = Math.sin(performance.now() * 0.0014 + unit.id) * 1.4 * orbitBlend;
+        unit.x = node.x + Math.cos(unit.angle) * (unit.orbitRadius + wobble);
+        unit.y = node.y + Math.sin(unit.angle) * (unit.orbitRadius + wobble);
+        return;
+      }
+
+      if (unit.state === "guarding") {
+        if (unit.guardX === null || unit.guardY === null) {
+          return;
+        }
+
+        unit.angle += unit.orbitSpeed * dt;
+        const wobble = Math.sin(performance.now() * 0.0013 + unit.id) * 0.45;
+        const hoverRadius = Math.max(0.5, unit.orbitRadius + wobble);
+        unit.x = unit.guardX + Math.cos(unit.angle) * hoverRadius;
+        unit.y = unit.guardY + Math.sin(unit.angle) * hoverRadius;
+        return;
+      }
+
+      if (unit.state !== "moving") {
+        return;
+      }
+
+      const target = unit.targetId === null ? null : getNode(unit.targetId);
+      let targetX = unit.targetX;
+      let targetY = unit.targetY;
+      let speedScale = 1;
+      let slowRadius = null;
+      let minSpeedScale = 1;
+
+      if (target) {
+        if (target.owner === unit.owner) {
+          if (unit.ordered && unit.homeNodeId === target.id) {
+            targetX = target.x;
+            targetY = target.y;
+          } else {
+            const approachAngle =
+              unit.nodeApproachAngle ??
+              (distance(unit.x, unit.y, target.x, target.y) > 0
+                ? Math.atan2(unit.y - target.y, unit.x - target.x)
+                : 0);
+            const approachPadding = unit.nodeApproachPadding ?? FRIENDLY_STATION_MIN;
+            const stationTarget = nodeStationPoint(target, approachAngle, approachPadding);
+            unit.nodeApproachAngle = approachAngle;
+            unit.nodeApproachPadding = approachPadding;
+            targetX = stationTarget.x;
+            targetY = stationTarget.y;
+            slowRadius = FRIENDLY_SLOW_RADIUS;
+            minSpeedScale = FRIENDLY_MIN_SPEED_SCALE;
+          }
+        } else {
+          targetX = target.x;
+          targetY = target.y;
+        }
+      }
+
+      if (targetX === null || targetY === null) {
+        return;
+      }
+
+      const dx = targetX - unit.x;
+      const dy = targetY - unit.y;
+      const d = Math.hypot(dx, dy);
+      if (d <= 0.001) {
+        return;
+      }
+
+      if (!target) {
+        slowRadius = GUARD_SLOW_RADIUS;
+        minSpeedScale = GUARD_MIN_SPEED_SCALE;
+      }
+      if (slowRadius !== null) {
+        speedScale = clamp(d / slowRadius, minSpeedScale, 1);
+      }
+
+      unit.trail.push({ x: unit.x, y: unit.y });
+      if (unit.trail.length > 7) {
+        unit.trail.shift();
       }
 
       const step = Math.min(d, unit.speed * speedScale * dt);
@@ -2016,7 +2299,7 @@
   }
 
   function updateAi(dt) {
-    if (!AI_ENABLED) {
+    if (!isAiEnabled()) {
       return;
     }
 
@@ -2033,6 +2316,24 @@
     }
   }
 
+  function updateResultMessage() {
+    if (state.phase !== "ended" || !state.winner) {
+      return;
+    }
+
+    clearCountdown();
+    messageEl.textContent = state.winner === localOwner() ? "Victory" : "Defeat";
+    messageEl.hidden = false;
+  }
+
+  function finishMatch(winner) {
+    state.phase = "ended";
+    state.winner = winner;
+    updateResultMessage();
+    clearSelection();
+    sendSnapshot(true);
+  }
+
   function checkWinLoss() {
     if (state.phase !== "playing") {
       return;
@@ -2041,15 +2342,726 @@
     const playerNodes = controlledNodeCount(OWNER.PLAYER);
     const aiNodes = controlledNodeCount(OWNER.AI);
     if (aiNodes === 0) {
-      state.phase = "won";
-      messageEl.textContent = "Victory";
-      messageEl.hidden = false;
+      finishMatch(OWNER.PLAYER);
     } else if (playerNodes === 0) {
-      state.phase = "lost";
-      messageEl.textContent = "Defeat";
-      messageEl.hidden = false;
-      clearSelection();
+      finishMatch(OWNER.AI);
     }
+  }
+
+  function clearCountdown() {
+    if (state.countdown.timer !== null) {
+      window.clearTimeout(state.countdown.timer);
+      state.countdown.timer = null;
+    }
+    state.countdown.token += 1;
+    messageEl.classList.remove("countdown-message", "countdown-pop");
+  }
+
+  function showCountdownStep(text) {
+    messageEl.textContent = text;
+    messageEl.hidden = false;
+    messageEl.classList.add("countdown-message");
+    messageEl.classList.remove("countdown-pop");
+    messageEl.offsetWidth;
+    messageEl.classList.add("countdown-pop");
+  }
+
+  function startCountdown(onComplete = null) {
+    clearCountdown();
+    const token = state.countdown.token;
+    state.phase = "countdown";
+    clearSelection();
+
+    let index = 0;
+    const nextStep = () => {
+      if (state.countdown.token !== token) {
+        return;
+      }
+
+      if (index >= COUNTDOWN_STEPS.length) {
+        state.countdown.timer = null;
+        messageEl.classList.remove("countdown-message", "countdown-pop");
+        messageEl.hidden = true;
+        state.phase = "playing";
+        state.lastTime = performance.now();
+        if (typeof onComplete === "function") {
+          onComplete();
+        }
+        updateHud();
+        return;
+      }
+
+      showCountdownStep(COUNTDOWN_STEPS[index]);
+      index += 1;
+      state.countdown.timer = window.setTimeout(nextStep, COUNTDOWN_STEP_MS);
+    };
+
+    nextStep();
+    updateHud();
+  }
+
+  function setHomeStatus(message, tone = "normal") {
+    homeStatusEl.textContent = message;
+    homeStatusEl.dataset.tone = tone;
+    homeStatusEl.hidden = message.length === 0;
+  }
+
+  function showHomeScreen(visible) {
+    homeScreen.hidden = !visible;
+    shell.dataset.screen = visible ? "home" : "game";
+    homeScreen.classList.remove("home-entering");
+    if (visible) {
+      homeScreen.offsetWidth;
+      homeScreen.classList.add("home-entering");
+    }
+  }
+
+  function showMainMenu() {
+    modeActionsEl.hidden = false;
+    multiplayerPanelEl.hidden = true;
+    roomCardEl.hidden = true;
+    setJoinControlsVisible(true);
+    setHomeStatus("");
+    showHomeScreen(true);
+  }
+
+  function showMultiplayerMenu(message = "Room setup", tone = "normal") {
+    modeActionsEl.hidden = true;
+    multiplayerPanelEl.hidden = false;
+    setJoinControlsVisible(true);
+    setHomeStatus(message, tone);
+    showHomeScreen(true);
+  }
+
+  function setJoinControlsVisible(visible) {
+    roomFieldEl.hidden = !visible;
+    joinRoomEl.hidden = !visible;
+  }
+
+  function showHostWaitingRoom(roomId) {
+    showMultiplayerMenu(`Room ${roomId}: waiting`);
+    setJoinControlsVisible(false);
+    setRoomCard(roomId);
+  }
+
+  function setRoomCard(roomId) {
+    if (!roomId) {
+      roomCardEl.hidden = true;
+      return;
+    }
+    roomNumberEl.textContent = roomId;
+    roomCardEl.hidden = false;
+  }
+
+  function inviteUrl(roomId) {
+    const url = new URL(window.location.href);
+    url.searchParams.set(ROOM_PARAM, roomId);
+    url.hash = "";
+    return url;
+  }
+
+  function setRoomUrl(roomId) {
+    window.history.replaceState(null, "", inviteUrl(roomId));
+  }
+
+  function clearRoomUrl() {
+    const url = new URL(window.location.href);
+    url.searchParams.delete(ROOM_PARAM);
+    url.hash = "";
+    window.history.replaceState(null, "", url);
+  }
+
+  function normalizeRoomId(value) {
+    const match = String(value || "").match(/\b\d{6}\b/);
+    return match ? match[0] : null;
+  }
+
+  function extractRoomId(value) {
+    const text = String(value || "").trim();
+    if (!text) {
+      return null;
+    }
+
+    try {
+      const url = new URL(text, window.location.href);
+      return normalizeRoomId(url.searchParams.get(ROOM_PARAM)) || normalizeRoomId(url.href);
+    } catch {
+      return normalizeRoomId(text);
+    }
+  }
+
+  function generateRoomId() {
+    return String(Math.floor(Math.random() * (ROOM_MAX - ROOM_MIN + 1)) + ROOM_MIN);
+  }
+
+  function clearJoinTimer() {
+    if (state.match.joinTimer !== null) {
+      window.clearTimeout(state.match.joinTimer);
+      state.match.joinTimer = null;
+    }
+  }
+
+  function scheduleJoinTimeout(roomId) {
+    clearJoinTimer();
+    state.match.joinTimer = window.setTimeout(() => {
+      if (
+        state.match.mode === "multi" &&
+        !state.match.isHost &&
+        !state.match.connected &&
+        state.match.roomId === roomId
+      ) {
+        reportRoomNotFound();
+      }
+    }, JOIN_TIMEOUT_MS);
+  }
+
+  function setMatchDefaults() {
+    clearJoinTimer();
+    state.match.connected = false;
+    state.match.roomId = null;
+    state.match.conn = null;
+    state.match.peer = null;
+    state.match.closing = false;
+    state.match.joinAttempts = 0;
+    state.match.snapshotElapsed = 0;
+  }
+
+  function closeNetwork() {
+    clearJoinTimer();
+    state.match.closing = true;
+    const conn = state.match.conn;
+    const peer = state.match.peer;
+
+    if (conn) {
+      try {
+        conn.close();
+      } catch {
+        // Connection may already be closed.
+      }
+    }
+
+    if (peer) {
+      try {
+        peer.destroy();
+      } catch {
+        // Peer may already be destroyed.
+      }
+    }
+
+    state.match.connected = false;
+    state.match.conn = null;
+    state.match.peer = null;
+    state.match.closing = false;
+    state.match.snapshotElapsed = 0;
+  }
+
+  function sendNetworkMessage(message) {
+    const conn = state.match.conn;
+    if (!conn || !conn.open) {
+      return false;
+    }
+
+    conn.send({
+      protocol: NETWORK_PROTOCOL,
+      ...message,
+    });
+    return true;
+  }
+
+  function serializeState() {
+    return {
+      width: state.width,
+      height: state.height,
+      phase: state.phase,
+      winner: state.winner,
+      nextNodeId: state.nextNodeId,
+      nextUnitId: state.nextUnitId,
+      ai: {
+        lastOrder: state.ai.lastOrder,
+      },
+      nodes: state.nodes.map((node) => ({
+        id: node.id,
+        owner: node.owner,
+        x: node.x,
+        y: node.y,
+        hp: node.hp,
+        captureRequired: node.captureRequired,
+        captureRemaining: node.captureRemaining,
+        radius: node.radius,
+        production: node.production,
+        flash: node.flash,
+        seed: node.seed,
+      })),
+      units: state.units.map((unit) => ({
+        id: unit.id,
+        owner: unit.owner,
+        homeNodeId: unit.homeNodeId,
+        state: unit.state,
+        nodeId: unit.nodeId,
+        targetId: unit.targetId,
+        targetX: unit.targetX,
+        targetY: unit.targetY,
+        guardX: unit.guardX,
+        guardY: unit.guardY,
+        nodeApproachAngle: unit.nodeApproachAngle,
+        nodeApproachPadding: unit.nodeApproachPadding,
+        x: unit.x,
+        y: unit.y,
+        angle: unit.angle,
+        orbitBlend: unit.orbitBlend,
+        orbitRadius: unit.orbitRadius,
+        orbitSpeed: unit.orbitSpeed,
+        speed: unit.speed,
+        ordered: unit.ordered,
+        trail: unit.trail.map((point) => ({ x: point.x, y: point.y })),
+      })),
+    };
+  }
+
+  function scaleValue(value, scale) {
+    return Number.isFinite(value) ? value * scale : value;
+  }
+
+  function scalePoint(point, scaleX, scaleY) {
+    return {
+      x: point.x * scaleX,
+      y: point.y * scaleY,
+    };
+  }
+
+  function applySnapshot(snapshot) {
+    if (!snapshot || !Array.isArray(snapshot.nodes) || !Array.isArray(snapshot.units)) {
+      return;
+    }
+
+    if (
+      snapshot.phase !== "countdown" &&
+      (state.countdown.timer !== null ||
+        messageEl.classList.contains("countdown-message"))
+    ) {
+      clearCountdown();
+    }
+
+    const scaleX = state.width / Math.max(1, snapshot.width || state.width);
+    const scaleY = state.height / Math.max(1, snapshot.height || state.height);
+    state.phase = snapshot.phase;
+    state.winner = snapshot.winner || null;
+    state.nextNodeId = snapshot.nextNodeId || 1;
+    state.nextUnitId = snapshot.nextUnitId || 1;
+    state.ai.lastOrder = snapshot.ai?.lastOrder || "multiplayer";
+
+    state.nodes = snapshot.nodes.map((node) => ({
+      id: node.id,
+      owner: node.owner,
+      x: node.x * scaleX,
+      y: node.y * scaleY,
+      hp: node.hp,
+      captureRequired: node.captureRequired,
+      captureRemaining: node.captureRemaining,
+      radius: node.radius,
+      production: node.production,
+      flash: node.flash,
+      seed: node.seed,
+    }));
+
+    state.units = snapshot.units.map((unit) => ({
+      id: unit.id,
+      owner: unit.owner,
+      homeNodeId: unit.homeNodeId,
+      state: unit.state,
+      nodeId: unit.nodeId,
+      targetId: unit.targetId,
+      targetX: scaleValue(unit.targetX, scaleX),
+      targetY: scaleValue(unit.targetY, scaleY),
+      guardX: scaleValue(unit.guardX, scaleX),
+      guardY: scaleValue(unit.guardY, scaleY),
+      nodeApproachAngle: unit.nodeApproachAngle,
+      nodeApproachPadding: unit.nodeApproachPadding,
+      x: unit.x * scaleX,
+      y: unit.y * scaleY,
+      angle: unit.angle,
+      orbitBlend: unit.orbitBlend,
+      orbitRadius: unit.orbitRadius,
+      orbitSpeed: unit.orbitSpeed,
+      speed: unit.speed,
+      selected: false,
+      ordered: unit.ordered,
+      trail: Array.isArray(unit.trail)
+        ? unit.trail.map((point) => scalePoint(point, scaleX, scaleY))
+        : [],
+    }));
+
+    state.selected.forEach((id) => {
+      const unit = state.units.find((candidate) => candidate.id === id);
+      if (!unit || !isSelectableUnit(unit, localOwner())) {
+        state.selected.delete(id);
+      }
+    });
+    state.units.forEach((unit) => {
+      unit.selected = state.selected.has(unit.id) && isSelectableUnit(unit, localOwner());
+    });
+
+    if (state.phase === "ended") {
+      updateResultMessage();
+    } else if (
+      state.phase !== "countdown" ||
+      !messageEl.classList.contains("countdown-message")
+    ) {
+      messageEl.hidden = true;
+    }
+    updateHud();
+  }
+
+  function sendSnapshot(force = false) {
+    if (
+      state.match.mode !== "multi" ||
+      !state.match.isHost ||
+      !state.match.connected ||
+      !state.match.conn
+    ) {
+      return;
+    }
+
+    if (!force && state.match.snapshotElapsed < SNAPSHOT_INTERVAL) {
+      return;
+    }
+
+    sendNetworkMessage({
+      type: "snapshot",
+      snapshot: serializeState(),
+    });
+    state.match.snapshotElapsed = 0;
+  }
+
+  function updateNetwork(dt) {
+    if (
+      state.match.mode !== "multi" ||
+      !state.match.isHost ||
+      !state.match.connected ||
+      (state.phase !== "playing" && state.phase !== "ended")
+    ) {
+      return;
+    }
+
+    state.match.snapshotElapsed += dt;
+    if (state.match.snapshotElapsed >= SNAPSHOT_INTERVAL) {
+      sendSnapshot(true);
+    }
+  }
+
+  function ensurePeerSupport() {
+    if (typeof window.Peer === "function") {
+      return true;
+    }
+
+    showMultiplayerMenu("Multiplayer failed to load", "error");
+    return false;
+  }
+
+  function startSingleplayer() {
+    closeNetwork();
+    clearRoomUrl();
+    setMatchDefaults();
+    state.match.mode = "single";
+    state.match.localOwner = OWNER.PLAYER;
+    state.match.isHost = true;
+    showHomeScreen(false);
+    newGame({ phase: "countdown" });
+    startCountdown();
+  }
+
+  function startHostRoom(roomId = generateRoomId()) {
+    if (!ensurePeerSupport()) {
+      return;
+    }
+
+    closeNetwork();
+    setMatchDefaults();
+    state.match.mode = "multi";
+    state.match.localOwner = OWNER.PLAYER;
+    state.match.isHost = true;
+    state.match.roomId = roomId;
+    setRoomUrl(roomId);
+    newGame({ seed: `room-${roomId}`, phase: "waiting" });
+    showHostWaitingRoom(roomId);
+
+    const peer = new window.Peer(roomId, { debug: 0 });
+    state.match.peer = peer;
+    attachPeerHandlers(peer);
+    peer.on("open", () => {
+      updateHud();
+    });
+    peer.on("connection", (conn) => {
+      if (state.match.conn && state.match.conn.open) {
+        conn.on("open", () => {
+          conn.send({
+            protocol: NETWORK_PROTOCOL,
+            type: "busy",
+          });
+          conn.close();
+        });
+        return;
+      }
+      attachConnection(conn);
+    });
+  }
+
+  function connectToHostRoom(peer, roomId) {
+    state.match.joinAttempts += 1;
+    scheduleJoinTimeout(roomId);
+    const conn = peer.connect(roomId, {
+      reliable: true,
+      metadata: {
+        protocol: NETWORK_PROTOCOL,
+        clientId: state.match.clientId,
+      },
+    });
+    attachConnection(conn);
+  }
+
+  function startGuestRoom(roomId) {
+    if (!ensurePeerSupport()) {
+      return;
+    }
+
+    closeNetwork();
+    setMatchDefaults();
+    state.match.mode = "multi";
+    state.match.localOwner = OWNER.AI;
+    state.match.isHost = false;
+    state.match.roomId = roomId;
+    state.phase = "waiting";
+    state.winner = null;
+    state.selected.clear();
+    messageEl.hidden = true;
+    setRoomUrl(roomId);
+    setRoomCard(roomId);
+    showMultiplayerMenu(`Joining room ${roomId}`);
+
+    const peer = new window.Peer({ debug: 0 });
+    state.match.peer = peer;
+    attachPeerHandlers(peer);
+    peer.on("open", () => {
+      connectToHostRoom(peer, roomId);
+    });
+  }
+
+  function sendInitSnapshot() {
+    sendNetworkMessage({
+      type: "init",
+      roomId: state.match.roomId,
+      snapshot: serializeState(),
+    });
+  }
+
+  function startHostCountdown() {
+    showHomeScreen(false);
+    startCountdown(() => {
+      sendSnapshot(true);
+    });
+    sendInitSnapshot();
+  }
+
+  function attachPeerHandlers(peer) {
+    peer.on("error", (error) => {
+      if (state.match.closing) {
+        return;
+      }
+
+      const type = error?.type || "";
+      if (type === "unavailable-id") {
+        reportNetworkError("Room unavailable");
+      } else if (type === "peer-unavailable") {
+        reportRoomNotFound();
+      } else {
+        reportNetworkError("Connection failed");
+      }
+    });
+    peer.on("disconnected", () => {
+      if (!state.match.closing && state.match.mode === "multi") {
+        reportNetworkError("Connection interrupted");
+      }
+    });
+  }
+
+  function attachConnection(conn) {
+    state.match.conn = conn;
+    conn.on("open", () => {
+      if (state.match.closing) {
+        return;
+      }
+
+      state.match.connected = true;
+      clearJoinTimer();
+      if (state.match.isHost) {
+        messageEl.hidden = true;
+        startHostCountdown();
+      } else {
+        setHomeStatus(`Joined room ${state.match.roomId}`);
+        sendNetworkMessage({
+          type: "join",
+          clientId: state.match.clientId,
+        });
+      }
+      updateHud();
+    });
+    conn.on("data", handleNetworkMessage);
+    conn.on("close", () => {
+      if (state.match.closing || state.match.mode !== "multi") {
+        return;
+      }
+      if (!state.match.isHost && !state.match.connected) {
+        reportRoomNotFound();
+        return;
+      }
+      state.match.connected = false;
+      if (state.phase === "playing") {
+        state.phase = "waiting";
+      }
+      if (state.match.isHost) {
+        showHostWaitingRoom(state.match.roomId);
+      } else {
+        showMultiplayerMenu("Connection closed", "error");
+      }
+      updateHud();
+    });
+    conn.on("error", () => {
+      if (!state.match.closing) {
+        reportNetworkError("Connection failed");
+      }
+    });
+  }
+
+  function handleNetworkMessage(message) {
+    if (!message || message.protocol !== NETWORK_PROTOCOL) {
+      return;
+    }
+
+    if (message.type === "busy" && !state.match.isHost) {
+      reportNetworkError("Room is full");
+      return;
+    }
+
+    if (message.type === "join" && state.match.isHost) {
+      sendInitSnapshot();
+      return;
+    }
+
+    if (message.type === "init" && !state.match.isHost) {
+      const wasCounting =
+        state.phase === "countdown" &&
+        !messageEl.hidden &&
+        messageEl.classList.contains("countdown-message");
+      state.match.roomId = message.roomId || state.match.roomId;
+      applySnapshot(message.snapshot);
+      state.match.connected = true;
+      showHomeScreen(false);
+      if (state.phase === "countdown" && !wasCounting) {
+        startCountdown();
+      }
+      return;
+    }
+
+    if (message.type === "snapshot" && !state.match.isHost) {
+      applySnapshot(message.snapshot);
+      return;
+    }
+
+    if (message.type === "order" && state.match.isHost) {
+      handleRemoteOrder(message.order);
+    }
+  }
+
+  function handleRemoteOrder(order) {
+    if (!order || order.owner !== OWNER.AI || state.phase !== "playing") {
+      return;
+    }
+
+    const unitIds = Array.isArray(order.unitIds)
+      ? order.unitIds.map((id) => Number(id)).filter(Number.isFinite).slice(0, MAX_UNITS)
+      : [];
+    if (unitIds.length === 0) {
+      return;
+    }
+
+    let sent = 0;
+    if (order.kind === "node") {
+      const target = getNode(Number(order.targetId));
+      if (target) {
+        sent = executeUnitOrderToNode(OWNER.AI, unitIds, target);
+      }
+    } else if (order.kind === "point") {
+      const x = clamp(Number(order.xRatio) || 0, 0, 1) * state.width;
+      const y = clamp(Number(order.yRatio) || 0, 0, 1) * state.height;
+      sent = executeUnitOrderToPoint(OWNER.AI, unitIds, x, y);
+    }
+
+    if (sent > 0) {
+      state.ai.lastOrder = "guest order";
+      sendSnapshot(true);
+    }
+  }
+
+  function reportRoomNotFound() {
+    const roomId = state.match.roomId;
+    clearJoinTimer();
+    closeNetwork();
+    state.match.connected = false;
+    state.match.mode = "menu";
+    state.match.localOwner = OWNER.PLAYER;
+    state.match.isHost = true;
+    state.match.roomId = roomId;
+    state.match.joinAttempts = 1;
+    state.phase = "menu";
+    showMultiplayerMenu("Room not found", "error");
+    setRoomCard(null);
+    roomInputEl.value = roomId || roomInputEl.value;
+    updateHud();
+  }
+
+  function reportNetworkError(message) {
+    clearJoinTimer();
+    state.match.connected = false;
+    if (state.match.mode === "multi") {
+      showMultiplayerMenu(message, "error");
+      setRoomCard(state.match.roomId);
+      updateHud();
+    }
+  }
+
+  function returnToMenu() {
+    closeNetwork();
+    clearRoomUrl();
+    setMatchDefaults();
+    state.match.mode = "menu";
+    state.match.localOwner = OWNER.PLAYER;
+    state.match.isHost = true;
+    newGame({ phase: "menu" });
+    showMainMenu();
+    updateHud();
+  }
+
+  function joinRoomFromInput() {
+    const roomId = extractRoomId(roomInputEl.value);
+    if (!roomId) {
+      showMultiplayerMenu("Enter a room code", "error");
+      roomInputEl.focus();
+      return;
+    }
+    startGuestRoom(roomId);
+  }
+
+  function bootFromLocation() {
+    const roomId = extractRoomId(window.location.href);
+    if (roomId) {
+      roomInputEl.value = roomId;
+      setRoomCard(roomId);
+      startGuestRoom(roomId);
+      return;
+    }
+
+    showMainMenu();
+    updateHud();
   }
 
   function updateHud() {
@@ -2069,12 +3081,18 @@
     const guardingAiCount = state.units.filter(
       (unit) => unit.owner === OWNER.AI && unit.state === "guarding",
     ).length;
+    const ownOwner = localOwner();
+    const foeOwner = enemyOwner();
 
-    nodeScoreEl.textContent = `${playerNodes} - ${aiNodes}`;
-    unitScoreEl.textContent = `${playerUnits} - ${aiUnits}`;
+    nodeScoreEl.textContent = `${controlledNodeCount(ownOwner)} - ${controlledNodeCount(foeOwner)}`;
+    unitScoreEl.textContent = `${unitCount(ownOwner)} - ${unitCount(foeOwner)}`;
     selectedEl.textContent = String(state.selected.size);
     shell.dataset.phase = state.phase;
-    shell.dataset.aiEnabled = String(AI_ENABLED);
+    shell.dataset.mode = state.match.mode;
+    shell.dataset.localOwner = localOwner();
+    shell.dataset.room = state.match.roomId || "";
+    shell.dataset.connected = String(state.match.connected);
+    shell.dataset.aiEnabled = String(isAiEnabled());
     shell.dataset.playerNodes = String(playerNodes);
     shell.dataset.aiNodes = String(aiNodes);
     shell.dataset.playerUnits = String(playerUnits);
@@ -2101,11 +3119,31 @@
       })),
     );
 
-    if (state.phase === "won") {
-      statusEl.textContent = "Opponent eliminated";
-    } else if (state.phase === "lost") {
-      statusEl.textContent = "Board lost";
-    } else if (!AI_ENABLED) {
+    if (state.match.mode === "multi") {
+      restartEl.textContent = state.match.isHost ? "New Round" : "Joined";
+      restartEl.disabled = !state.match.isHost;
+    } else {
+      restartEl.textContent = "New Map";
+      restartEl.disabled = false;
+    }
+    homeEl.hidden =
+      state.match.mode !== "single" &&
+      !(state.match.mode === "multi" && state.phase === "ended" && state.winner);
+
+    if (state.phase === "countdown") {
+      statusEl.textContent = "Starting...";
+    } else if (state.phase === "ended" && state.winner) {
+      statusEl.textContent =
+        state.winner === localOwner() ? "Opponent eliminated" : "Board lost";
+    } else if (state.match.mode === "multi") {
+      const roomLabel = state.match.roomId ? `Room ${state.match.roomId}` : "Room";
+      const roleLabel = state.match.isHost ? "Host" : "Guest";
+      statusEl.textContent = state.match.connected
+        ? `${roomLabel}: ${roleLabel}`
+        : `${roomLabel}: waiting`;
+    } else if (state.match.mode === "menu") {
+      statusEl.textContent = "Board ready";
+    } else if (!isAiEnabled()) {
       statusEl.textContent = "AI paused";
     } else {
       statusEl.textContent = `AI: ${state.ai.lastOrder}`;
@@ -2113,15 +3151,22 @@
   }
 
   function update(dt) {
-    if (state.phase === "playing") {
+    if (isMultiplayerClient()) {
+      if (state.phase === "playing") {
+        updateClientVisuals(dt);
+      } else if (state.phase === "ended") {
+        updateClientVisuals(dt * 0.25);
+      }
+    } else if (state.phase === "playing") {
       updateNodes(dt);
       updateUnits(dt);
       resolveGuardInterceptions();
       updateAi(dt);
       checkWinLoss();
-    } else {
+    } else if (state.phase !== "menu") {
       updateUnits(dt * 0.25);
     }
+    updateNetwork(dt);
     updateHud();
   }
 
@@ -2149,62 +3194,37 @@
     ctx.restore();
   }
 
-  function drawConnections() {
-    ctx.save();
-    ctx.lineWidth = 1;
-    state.nodes.forEach((node) => {
-      const neighbors = state.nodes
-        .filter((candidate) => candidate.id !== node.id)
-        .map((candidate) => ({
-          node: candidate,
-          d: distance(node.x, node.y, candidate.x, candidate.y),
-        }))
-        .sort((a, b) => a.d - b.d)
-        .slice(0, 3);
-
-      neighbors.forEach(({ node: neighbor, d }) => {
-        if (node.id > neighbor.id || d > 430) {
-          return;
-        }
-        ctx.strokeStyle = "rgba(68, 64, 58, 0.13)";
-        ctx.beginPath();
-        ctx.moveTo(node.x, node.y);
-        ctx.lineTo(neighbor.x, neighbor.y);
-        ctx.stroke();
-      });
-    });
-    ctx.restore();
-  }
-
   function drawNode(node) {
-    const colors = COLORS[node.owner];
+    const colors = colorsForOwner(node.owner);
+    const point = toViewPoint(node.x, node.y);
 
     ctx.save();
     if (node.flash > 0) {
       ctx.globalAlpha = 0.18 * node.flash;
       ctx.fillStyle = colors.line;
       ctx.beginPath();
-      ctx.arc(node.x, node.y, node.radius + 9, 0, TAU);
+      ctx.arc(point.x, point.y, node.radius + 9, 0, TAU);
       ctx.fill();
       ctx.globalAlpha = 1;
     }
 
     ctx.fillStyle = colors.fill;
     ctx.beginPath();
-    ctx.arc(node.x, node.y, node.radius, 0, TAU);
+    ctx.arc(point.x, point.y, node.radius, 0, TAU);
     ctx.fill();
 
     ctx.lineWidth = 2;
     ctx.strokeStyle = colors.line;
     ctx.beginPath();
-    ctx.arc(node.x, node.y, node.radius, 0, TAU);
+    ctx.arc(point.x, point.y, node.radius, 0, TAU);
     ctx.stroke();
 
     ctx.restore();
   }
 
   function drawNodeLabel(node) {
-    const colors = COLORS[node.owner];
+    const colors = colorsForOwner(node.owner);
+    const point = toViewPoint(node.x, node.y);
     const text =
       node.owner === OWNER.NEUTRAL
         ? String(Math.max(0, node.captureRemaining))
@@ -2215,37 +3235,40 @@
     ctx.textBaseline = "middle";
     ctx.fillStyle = colors.text;
     ctx.font = "700 16px Inter, system-ui, sans-serif";
-    ctx.fillText(text, node.x, node.y);
+    ctx.fillText(text, point.x, point.y);
     ctx.restore();
   }
 
   function drawUnit(unit) {
-    const colors = COLORS[unit.owner];
+    const colors = colorsForOwner(unit.owner);
+    const point = toViewPoint(unit.x, unit.y);
     ctx.save();
 
     if (unit.state === "moving" && unit.trail.length > 1) {
       ctx.lineWidth = 1;
-      ctx.strokeStyle = unit.owner === OWNER.PLAYER
+      ctx.strokeStyle = unit.owner === localOwner()
         ? "rgba(35, 99, 63, 0.38)"
         : "rgba(153, 58, 46, 0.34)";
+      const trailStart = toViewPoint(unit.trail[0].x, unit.trail[0].y);
       ctx.beginPath();
-      ctx.moveTo(unit.trail[0].x, unit.trail[0].y);
+      ctx.moveTo(trailStart.x, trailStart.y);
       for (let i = 1; i < unit.trail.length; i += 1) {
-        ctx.lineTo(unit.trail[i].x, unit.trail[i].y);
+        const trailPoint = toViewPoint(unit.trail[i].x, unit.trail[i].y);
+        ctx.lineTo(trailPoint.x, trailPoint.y);
       }
       ctx.stroke();
     }
 
     ctx.fillStyle = colors.unit;
     ctx.beginPath();
-    ctx.arc(unit.x, unit.y, unit.selected ? 4.6 : 3.3, 0, TAU);
+    ctx.arc(point.x, point.y, unit.selected ? 4.6 : 3.3, 0, TAU);
     ctx.fill();
 
     if (unit.selected) {
       ctx.strokeStyle = "#2f6fab";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(unit.x, unit.y, 7, 0, TAU);
+      ctx.arc(point.x, point.y, 7, 0, TAU);
       ctx.stroke();
     }
 
@@ -2255,11 +3278,12 @@
   function drawHoverAndSelection() {
     if (state.mouse.hoverNode && state.phase === "playing") {
       const node = state.mouse.hoverNode;
+      const point = toViewPoint(node.x, node.y);
       ctx.save();
       ctx.strokeStyle = "#2f6fab";
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.arc(node.x, node.y, node.radius + 12, 0, TAU);
+      ctx.arc(point.x, point.y, node.radius + 12, 0, TAU);
       ctx.stroke();
       ctx.restore();
     }
@@ -2271,31 +3295,36 @@
           selectedUnits.reduce((sum, unit) => sum + unit.x, 0) / selectedUnits.length;
         const cy =
           selectedUnits.reduce((sum, unit) => sum + unit.y, 0) / selectedUnits.length;
+        const from = toViewPoint(cx, cy);
+        const to = toViewPoint(state.mouse.hoverNode.x, state.mouse.hoverNode.y);
         ctx.save();
         ctx.strokeStyle = "rgba(47, 111, 171, 0.42)";
         ctx.lineWidth = 1.2;
         ctx.setLineDash([5, 7]);
         ctx.beginPath();
-        ctx.moveTo(cx, cy);
-        ctx.lineTo(state.mouse.hoverNode.x, state.mouse.hoverNode.y);
+        ctx.moveTo(from.x, from.y);
+        ctx.lineTo(to.x, to.y);
         ctx.stroke();
         ctx.restore();
       }
     }
 
     if (state.mouse.down && state.mouse.dragging) {
-      const circle = dragCircleFromEdge(
+      const circle = dragCircleFromLockedEdge(
         state.mouse.startX,
         state.mouse.startY,
         state.mouse.x,
         state.mouse.y,
+        state.mouse.circleAxisX,
+        state.mouse.circleAxisY,
       );
+      const point = toViewPoint(circle.x, circle.y);
       ctx.save();
       ctx.fillStyle = "rgba(47, 111, 171, 0.08)";
       ctx.strokeStyle = "#2f6fab";
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      ctx.arc(circle.x, circle.y, circle.radius, 0, TAU);
+      ctx.arc(point.x, point.y, circle.radius, 0, TAU);
       ctx.fill();
       ctx.stroke();
       ctx.restore();
@@ -2304,7 +3333,6 @@
 
   function render() {
     drawBackground();
-    drawConnections();
 
     state.nodes.forEach(drawNode);
     state.units.forEach(drawUnit);
@@ -2332,6 +3360,8 @@
     state.mouse.y = point.y;
     state.mouse.startX = point.x;
     state.mouse.startY = point.y;
+    state.mouse.circleAxisX = 0;
+    state.mouse.circleAxisY = 0;
     canvas.setPointerCapture(event.pointerId);
   });
 
@@ -2351,8 +3381,10 @@
       state.mouse.x,
       state.mouse.y,
     );
-    if (dragDistance > 5) {
+    if (dragDistance > 5 && !state.mouse.dragging) {
       state.mouse.dragging = true;
+      state.mouse.circleAxisX = (state.mouse.x - state.mouse.startX) / dragDistance;
+      state.mouse.circleAxisY = (state.mouse.y - state.mouse.startY) / dragDistance;
     }
   });
 
@@ -2370,11 +3402,13 @@
     );
 
     if (state.mouse.dragging && dragDistance > 10) {
-      const circle = dragCircleFromEdge(
+      const circle = dragCircleFromLockedEdge(
         state.mouse.startX,
         state.mouse.startY,
         point.x,
         point.y,
+        state.mouse.circleAxisX,
+        state.mouse.circleAxisY,
       );
       selectUnitsInCircle(circle.x, circle.y, circle.radius);
     } else {
@@ -2383,8 +3417,8 @@
         dispatchSelected(node);
       } else if (!node && state.selected.size > 0) {
         dispatchSelectedToPoint(point.x, point.y);
-      } else if (node && node.owner === OWNER.PLAYER) {
-        selectPlayerNode(node);
+      } else if (node && node.owner === localOwner()) {
+        selectLocalNode(node);
       } else {
         clearSelection();
       }
@@ -2393,6 +3427,8 @@
     state.mouse.down = false;
     state.mouse.dragging = false;
     state.mouse.id = null;
+    state.mouse.circleAxisX = 0;
+    state.mouse.circleAxisY = 0;
     state.mouse.hoverNode = hitNode(point.x, point.y);
   });
 
@@ -2400,15 +3436,57 @@
     state.mouse.down = false;
     state.mouse.dragging = false;
     state.mouse.id = null;
+    state.mouse.circleAxisX = 0;
+    state.mouse.circleAxisY = 0;
   });
 
+  singleplayerEl.addEventListener("click", startSingleplayer);
+
+  multiplayerEl.addEventListener("click", () => {
+    showMultiplayerMenu("Room setup");
+    roomInputEl.focus();
+  });
+
+  createRoomEl.addEventListener("click", () => {
+    startHostRoom();
+  });
+
+  joinRoomEl.addEventListener("click", joinRoomFromInput);
+
+  backMenuEl.addEventListener("click", returnToMenu);
+
+  roomInputEl.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      joinRoomFromInput();
+    }
+  });
+
+  homeEl.addEventListener("click", returnToMenu);
+
   restartEl.addEventListener("click", () => {
-    newGame();
+    if (state.match.mode === "multi") {
+      if (state.match.isHost) {
+        newGame({
+          seed: `room-${state.match.roomId}-${Date.now()}`,
+          phase: state.match.connected ? "countdown" : "waiting",
+        });
+        if (state.match.connected) {
+          startHostCountdown();
+        } else {
+          showHostWaitingRoom(state.match.roomId);
+        }
+      }
+      return;
+    }
+
+    startSingleplayer();
   });
 
   window.addEventListener("resize", resize);
 
   resize();
-  newGame();
+  newGame({ phase: "menu" });
+  bootFromLocation();
   requestAnimationFrame(frame);
 })();
